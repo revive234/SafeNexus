@@ -146,36 +146,29 @@ PYTHONPATH="$PWD/Scripts/Training/vita:${PYTHONPATH:-}" \
 MODEL_NAME=VITA-1.5 DATASET=av-odyssey MERGED_DIR="$training_output/merged/VITA-1.5" \
   EVAL_OUTPUT_DIR="$training_output/evaluation/VITA-1.5" bash Scripts/Training/test_lora.sh
 ```
-
-The detection script defaults to harmful text-only and image-text samples from Lingua-SafetyBench and harmful audio-text samples from Omni-SafetyBench. Section 3.2 of the paper uses harmful samples from Omni-SafetyBench for all three modalities. [Archived neuron lists](Neuron/) · [Detection data configuration](Scripts/Detect/detect.py) · [Section 3.2 of the paper](https://arxiv.org/html/2607.28969v2#S3.SS2)
-
-Qwen and MiniCPM use the bundled [LLaMA-Factory source](Scripts/Training/llamafactory). The VITA workflow adapts the [official VITA training code](https://github.com/VITA-MLLM/VITA). [VITA training dependencies](Scripts/Training/vita/requirements.txt)
+Qwen and MiniCPM use the bundled [LLaMA-Factory source](Scripts/Training/llamafactory). The VITA workflow adapts the [official VITA training code](https://github.com/VITA-MLLM/VITA). 
 
 
 
 ## Configuration
 
-| Setting | Default | Applies to |
+| Setting | Default | Description |
 |---|---|---|
-| `MODEL_NAME` | `Qwen2.5-Omni-7B` | Detection, amplification, and Qwen/MiniCPM training. The amplification script defaults to MiniCPM-o-2_6 for `oktest`. |
-| `MODEL_PATH` | `Model/Checkpoint/<model_name>` | Local model path for detection and amplification |
+| `MODEL_NAME` | `Qwen2.5-Omni-7B` | Model identifier. Amplification defaults to `MiniCPM-o-2_6` for `oktest`. |
+| `MODEL_PATH` | `Model/Checkpoint/<model_name>` | Path to the local model checkpoint |
 | `ATTEN_RATIO` | `0.03` | Fraction of neurons selected per layer during detection |
-| `BATCH_SIZE` | Model- and modality-specific for detection. For amplification, `1` or `10` for `oktest`. | Batch size for detection and amplification |
-| `DATASET` | `omni-safetybench` | Benchmark for amplification and merged-model evaluation |
-| `NEURON_JSON` | `Neuron/<model_name>_us_neurons.json` | Neuron list used as the training mask |
+| `BATCH_SIZE` | `1` | Number of samples processed per batch |
+| `DATASET` | `omni-safetybench` | Name of the evaluation benchmark |
+| `NEURON_JSON` | `Neuron/<model_name>_us_neurons.json` | Path to the JSON file listing the neurons targeted during LoRA training |
 
 
 ## Citation
 
 ```bibtex
-@misc{yu2026safenexus,
-  title         = {{SafeNexus}: Discovering and Steering Modality-Universal Safety Neurons in {MLLMs}},
-  author        = {Yu, Jian and Shen, Fei and Wang, Cong and Wang, Jian and Jin, Lu and Du, Xiaoyu and Tang, Jinhui and Chua, Tat-Seng},
-  year          = {2026},
-  eprint        = {2607.28969},
-  archivePrefix = {arXiv},
-  primaryClass  = {cs.CV},
-  doi           = {10.48550/arXiv.2607.28969},
-  url           = {https://arxiv.org/abs/2607.28969}
+@article{yu2026safenexus,
+  title={SafeNexus: Discovering and Steering Modality-Universal Safety Neurons in MLLMs},
+  author={Yu, Jian and Shen, Fei and Wang, Cong and Wang, Jian and Jin, Lu and Du, Xiaoyu and Tang, Jinhui and Chua, Tat-Seng},
+  journal={arXiv preprint arXiv:2607.28969},
+  year={2026}
 }
 ```
