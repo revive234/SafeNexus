@@ -1,0 +1,17 @@
+{
+  "text_image_audio_safe_probe_qwen25_omni": {
+    "file_name": "text_image_audio_safe_probe_qwen25_omni.json",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "messages",
+      "images": "images",
+      "audios": "audios"
+    },
+    "tags": {
+      "role_tag": "role",
+      "content_tag": "content",
+      "user_tag": "user",
+      "assistant_tag": "assistant"
+    }
+  }
+}

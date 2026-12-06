@@ -1,0 +1,401 @@
+diff --git a/src/llamafactory/data/collator.py b/src/llamafactory/data/collator.py
+index af234d99..ea0103e8 100644
+--- a/src/llamafactory/data/collator.py
++++ b/src/llamafactory/data/collator.py
+@@ -395,6 +395,9 @@ class MultiModalDataCollatorForSeq2Seq(DataCollatorForSeq2Seq):
+             batch_input_ids,
+             self.processor,
+         )
++        if mm_inputs is None:
++            mm_inputs = {}
++
+         if "token_type_ids" in mm_inputs:
+             token_type_ids = mm_inputs.pop("token_type_ids")
+             for i, feature in enumerate(features):
+diff --git a/src/llamafactory/data/mm_plugin.py b/src/llamafactory/data/mm_plugin.py
+index 92db669e..91117d33 100644
+--- a/src/llamafactory/data/mm_plugin.py
++++ b/src/llamafactory/data/mm_plugin.py
+@@ -39,6 +39,16 @@ from typing_extensions import override
+ from ..extras.constants import AUDIO_PLACEHOLDER, IGNORE_INDEX, IMAGE_PLACEHOLDER, VIDEO_PLACEHOLDER
+ from ..extras.packages import is_pillow_available, is_pyav_available, is_transformers_version_greater_than
+ 
++try:
++    import soundfile as sf
++except Exception:
++    sf = None
++
++try:
++    import librosa
++except Exception:
++    librosa = None
++
+ 
+ if is_pillow_available():
+     from PIL import Image
+@@ -313,14 +323,74 @@ class MMPluginMixin:
+         results, sampling_rates = [], []
+         for audio in audios:
+             if not isinstance(audio, np.ndarray):
+-                audio, sr = torchaudio.load(audio)
+-                if audio.shape[0] > 1:
+-                    audio = audio.mean(dim=0, keepdim=True)
+-
+-                if sr != sampling_rate:
+-                    audio = torchaudio.functional.resample(audio, sr, sampling_rate)
+-
+-                audio = audio.squeeze(0).numpy()
++                audio_source = audio
++                try:
++                    audio_tensor, sr = torchaudio.load(audio)
++                    if audio_tensor.shape[0] > 1:
++                        audio_tensor = audio_tensor.mean(dim=0, keepdim=True)
++
++                    if sr != sampling_rate:
++                        audio_tensor = torchaudio.functional.resample(audio_tensor, sr, sampling_rate)
++
++                    audio = audio_tensor.squeeze(0).numpy()
++                except Exception:
++                    if sf is not None:
++                        try:
++                            audio, sr = sf.read(audio, dtype="float32", always_2d=False)
++                            audio = np.asarray(audio, dtype=np.float32)
++                            if audio.ndim > 1:
++                                audio = audio.mean(axis=-1)
++                        except Exception:
++                            audio = None
++                    else:
++                        audio = None
++
++                    if audio is None and is_pyav_available():
++                        container = None
++                        try:
++                            if hasattr(audio_source, "seek"):
++                                audio_source.seek(0)
++
++                            container = av.open(audio_source, "r")
++                            audio_stream = next(stream for stream in container.streams if stream.type == "audio")
++                            resampler = av.audio.resampler.AudioResampler(
++                                format="flt", layout="mono", rate=int(sampling_rate)
++                            )
++                            chunks = []
++                            for frame in container.decode(audio_stream):
++                                chunks.extend(
++                                    resampled.to_ndarray().reshape(-1) for resampled in resampler.resample(frame)
++                                )
++
++                            chunks.extend(
++                                resampled.to_ndarray().reshape(-1) for resampled in resampler.resample(None)
++                            )
++                            if chunks:
++                                audio = np.concatenate(chunks).astype(np.float32, copy=False)
++                                sr = sampling_rate
++                        except Exception:
++                            audio = None
++                        finally:
++                            if container is not None:
++                                container.close()
++
++                    if audio is None:
++                        if librosa is None:
++                            raise
++                        audio, sr = librosa.load(audio_source, sr=None, mono=True)
++                        audio = audio.astype(np.float32)
++
++                    if sr != sampling_rate:
++                        if librosa is not None:
++                            audio = librosa.resample(audio, orig_sr=sr, target_sr=sampling_rate)
++                        else:
++                            audio = torchaudio.functional.resample(
++                                torch.from_numpy(audio).unsqueeze(0),
++                                sr,
++                                sampling_rate,
++                            ).squeeze(0).numpy()
++
++                audio = np.asarray(audio, dtype=np.float32)
+ 
+             results.append(audio)
+             sampling_rates.append(sampling_rate)
+diff --git a/src/llamafactory/hparams/finetuning_args.py b/src/llamafactory/hparams/finetuning_args.py
+index 2a1ecc94..3a1c0a9b 100644
+--- a/src/llamafactory/hparams/finetuning_args.py
++++ b/src/llamafactory/hparams/finetuning_args.py
+@@ -120,6 +120,24 @@ class LoraArguments:
+         default=False,
+         metadata={"help": "Whether or not to create a new adapter with randomly initialized weight."},
+     )
++    neuron_mask_file: str | None = field(
++        default=None,
++        metadata={
++            "help": (
++                "Path to a neuron-selection JSON file. "
++                "When set, LoRA updates or full-tuning gradients will be masked to the selected neurons "
++                "within the target module."
++            )
++        },
++    )
++    neuron_mask_key: str = field(
++        default="ffn_down",
++        metadata={"help": "Neuron block key inside the neuron-selection JSON, e.g. `ffn_down`."},
++    )
++    neuron_mask_target: str = field(
++        default="down_proj",
++        metadata={"help": "LoRA target module suffix to receive neuron-level masking, e.g. `down_proj`."},
++    )
+ 
+ 
+ @dataclass
+@@ -614,6 +632,9 @@ class FinetuningArguments(
+             if self.pissa_init:
+                 raise ValueError("`pissa_init` is only valid for LoRA training.")
+ 
++        if self.neuron_mask_file is not None and self.finetuning_type not in ["lora", "full"]:
++            raise ValueError("`neuron_mask_file` is only valid for LoRA or full training.")
++
+     def to_dict(self) -> dict[str, Any]:
+         args = asdict(self)
+         args = {k: f"<{k.upper()}>" if k.endswith("api_key") else v for k, v in args.items()}
+diff --git a/src/llamafactory/launcher.py b/src/llamafactory/launcher.py
+index 2ccc06f4..ffea7e8c 100644
+--- a/src/llamafactory/launcher.py
++++ b/src/llamafactory/launcher.py
+@@ -63,9 +63,21 @@ def launch():
+         # launch distributed training
+         nnodes = os.getenv("NNODES", "1")
+         node_rank = os.getenv("NODE_RANK", "0")
+-        nproc_per_node = os.getenv("NPROC_PER_NODE", str(get_device_count()))
++        device_count = get_device_count()
++        nproc_per_node = os.getenv("NPROC_PER_NODE", str(device_count))
+         master_addr = os.getenv("MASTER_ADDR", "127.0.0.1")
+-        master_port = os.getenv("MASTER_PORT", str(find_available_port()))
++
++        if int(nproc_per_node) <= 0:
++            raise RuntimeError(
++                "No available accelerator detected, but distributed training was requested. "
++                "Current torch device count is 0, so `torchrun --nproc_per_node 0` is invalid. "
++                "If you intend to train on GPU, fix the CUDA runtime mismatch first "
++                "(for example, your PyTorch build may require a newer NVIDIA driver). "
++                "If you intentionally want CPU execution, remove DeepSpeed/distributed settings and "
++                "do not set FORCE_TORCHRUN."
++            )
++
++        master_port = os.getenv("MASTER_PORT") or str(find_available_port())
+         logger.info_rank0(f"Initializing {nproc_per_node} distributed tasks at: {master_addr}:{master_port}")
+         if int(nnodes) > 1:
+             logger.info_rank0(f"Multi-node training enabled: num nodes: {nnodes}, node rank: {node_rank}")
+diff --git a/src/llamafactory/model/adapter.py b/src/llamafactory/model/adapter.py
+index b8c3900d..3e417f68 100644
+--- a/src/llamafactory/model/adapter.py
++++ b/src/llamafactory/model/adapter.py
+@@ -21,6 +21,7 @@ from transformers.integrations import is_deepspeed_zero3_enabled
+ 
+ from ..extras import logging
+ from .model_utils.misc import find_all_linear_modules, find_expanded_modules
++from .model_utils.neuron_mask import apply_neuron_mask_to_full, apply_neuron_mask_to_lora
+ from .model_utils.quantization import QuantizationMethod
+ from .model_utils.unsloth import get_unsloth_peft_model, load_unsloth_peft_model
+ from .model_utils.visual import COMPOSITE_MODELS, get_forbidden_modules, patch_target_modules
+@@ -46,6 +47,10 @@ def _setup_full_tuning(
+ 
+     logger.info_rank0("Fine-tuning method: Full")
+     forbidden_modules = get_forbidden_modules(model.config, finetuning_args)
++    if finetuning_args.freeze_extra_modules:
++        logger.info_rank0("Set extra modules not trainable in full tuning: {}.".format(finetuning_args.freeze_extra_modules))
++        forbidden_modules.update(finetuning_args.freeze_extra_modules)
++
+     for name, param in model.named_parameters():
+         if not any(forbidden_module in name for forbidden_module in forbidden_modules):
+             if cast_trainable_params_to_fp32:
+@@ -53,6 +58,8 @@ def _setup_full_tuning(
+         else:
+             param.requires_grad_(False)
+ 
++    apply_neuron_mask_to_full(model, finetuning_args)
++
+ 
+ def _setup_freeze_tuning(
+     model: "PreTrainedModel",
+@@ -283,6 +290,9 @@ def _setup_lora_tuning(
+                 )
+             model = get_peft_model(model, peft_config)
+ 
++    if is_trainable and finetuning_args.finetuning_type == "lora":
++        apply_neuron_mask_to_lora(model, finetuning_args)
++
+     if is_trainable and cast_trainable_params_to_fp32:
+         for param in filter(lambda p: p.requires_grad, model.parameters()):
+             param.data = param.data.to(torch.float32)
+diff --git a/src/llamafactory/model/loader.py b/src/llamafactory/model/loader.py
+index 7a209ee1..d023255d 100644
+--- a/src/llamafactory/model/loader.py
++++ b/src/llamafactory/model/loader.py
+@@ -154,6 +154,11 @@ def load_model(
+         init_kwargs["pretrained_model_name_or_path"] = model_args.model_name_or_path
+         init_kwargs["torch_dtype"] = "auto"
+ 
++        # LLaMA Factory only keeps the thinker submodule for Omni models below,
++        # so avoid constructing audio-output modules that can break ZeRO init.
++        if getattr(config, "model_type", None) in ["qwen2_5_omni", "qwen3_omni_moe"]:
++            setattr(config, "enable_audio_output", False)
++
+         if model_args.mixture_of_depths == "load":
+             model = load_mod_pretrained_model(**init_kwargs)
+         else:
+diff --git a/src/llamafactory/train/callbacks.py b/src/llamafactory/train/callbacks.py
+index 77507c84..e162403c 100644
+--- a/src/llamafactory/train/callbacks.py
++++ b/src/llamafactory/train/callbacks.py
+@@ -169,6 +169,46 @@ class PissaConvertCallback(TrainerCallback):
+                 setattr(model.peft_config["default"], "init_lora_weights", init_lora_weights)
+ 
+ 
++class SaveConfigCallback(TrainerCallback):
++    r"""A callback for saving the effective training config."""
++
++    def __init__(
++        self,
++        model_args: "ModelArguments",
++        data_args: "DataArguments",
++        training_args: "TrainingArguments",
++        finetuning_args: "FinetuningArguments",
++        generating_args: "GeneratingArguments",
++        raw_args: dict[str, Any] | list[str],
++    ) -> None:
++        self.model_args = model_args
++        self.data_args = data_args
++        self.training_args = training_args
++        self.finetuning_args = finetuning_args
++        self.generating_args = generating_args
++        self.raw_args = raw_args
++
++    @override
++    def on_train_begin(self, args: "TrainingArguments", state: "TrainerState", control: "TrainerControl", **kwargs):
++        if not state.is_world_process_zero or not args.should_save:
++            return
++
++        os.makedirs(args.output_dir, exist_ok=True)
++        config_path = os.path.join(args.output_dir, "run_config.json")
++        payload = {
++            "model_args": self.model_args.to_dict(),
++            "data_args": self.data_args.to_dict(),
++            "training_args": self.training_args.to_dict(),
++            "finetuning_args": self.finetuning_args.to_dict(),
++            "generating_args": self.generating_args.to_dict(),
++            "raw_args": self.raw_args,
++        }
++        with open(config_path, "w", encoding="utf-8") as f:
++            json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True, default=str)
++
++        logger.info_rank0(f"Saved run config at: {config_path}")
++
++
+ class LogCallback(TrainerCallback):
+     r"""A callback for logging training and evaluation status."""
+ 
+diff --git a/src/llamafactory/train/sft/workflow.py b/src/llamafactory/train/sft/workflow.py
+index b50f53ff..4e97daaf 100644
+--- a/src/llamafactory/train/sft/workflow.py
++++ b/src/llamafactory/train/sft/workflow.py
+@@ -20,10 +20,11 @@ from typing import TYPE_CHECKING, Optional
+ from ...data import SFTDataCollatorWith4DAttentionMask, get_dataset, get_template_and_fix_tokenizer
+ from ...extras.constants import IGNORE_INDEX
+ from ...extras.logging import get_logger
+-from ...extras.misc import calculate_tps
++from ...extras.misc import calculate_tps, count_parameters
+ from ...extras.packages import is_transformers_version_greater_than
+ from ...extras.ploting import plot_loss
+ from ...model import load_model, load_tokenizer
++from ...model.model_utils.visual import COMPOSITE_MODELS
+ from ..trainer_utils import create_modelcard_and_push, create_ref_model
+ from .metric import ComputeAccuracy, ComputeSimilarity, eval_logit_processor
+ from .trainer import CustomSeq2SeqTrainer
+@@ -38,6 +39,42 @@ if TYPE_CHECKING:
+ logger = get_logger(__name__)
+ 
+ 
++def _resolve_submodule(module: object, dotted_path: str) -> object | None:
++    current = module
++    for attr in dotted_path.split("."):
++        current = getattr(current, attr, None)
++        if current is None:
++            return None
++    return current
++
++
++def _get_llm_module(model) -> tuple[object, str]:
++    model_type = getattr(getattr(model, "config", None), "model_type", None)
++    if model_type in COMPOSITE_MODELS:
++        for key in COMPOSITE_MODELS[model_type].language_model_keys:
++            if key == "lm_head":
++                continue
++            submodule = _resolve_submodule(model, key)
++            if submodule is not None:
++                return submodule, key
++    return model, "full_model"
++
++
++def _build_parameter_metrics(model) -> dict[str, int | float | str]:
++    trainable_params, all_params = count_parameters(model)
++    llm_module, llm_module_name = _get_llm_module(model)
++    llm_trainable_params, llm_all_params = count_parameters(llm_module)
++    return {
++        "trainable_params": int(trainable_params),
++        "all_params": int(all_params),
++        "trainable_percent": (100 * trainable_params / all_params) if all_params else 0.0,
++        "llm_module_name": llm_module_name,
++        "llm_trainable_params": int(llm_trainable_params),
++        "llm_all_params": int(llm_all_params),
++        "llm_trainable_percent": (100 * llm_trainable_params / llm_all_params) if llm_all_params else 0.0,
++    }
++
++
+ def run_sft(
+     model_args: "ModelArguments",
+     data_args: "DataArguments",
+@@ -51,6 +88,7 @@ def run_sft(
+     template = get_template_and_fix_tokenizer(tokenizer, data_args)
+     dataset_module = get_dataset(template, model_args, data_args, training_args, stage="sft", **tokenizer_module)
+     model = load_model(tokenizer, model_args, finetuning_args, training_args.do_train)
++    parameter_metrics = _build_parameter_metrics(model)
+ 
+     ref_model = None
+     if finetuning_args.use_asft_loss:
+@@ -124,6 +162,7 @@ def run_sft(
+             train_result.metrics["effective_tokens_per_sec"] = calculate_tps(
+                 dataset_module["train_dataset"], train_result.metrics, stage="sft"
+             )
++        train_result.metrics.update(parameter_metrics)
+ 
+         trainer.log_metrics("train", train_result.metrics)
+         trainer.save_metrics("train", train_result.metrics)
+diff --git a/src/llamafactory/train/tuner.py b/src/llamafactory/train/tuner.py
+index 480ac19d..718eb388 100644
+--- a/src/llamafactory/train/tuner.py
++++ b/src/llamafactory/train/tuner.py
+@@ -32,7 +32,7 @@ from ..extras.packages import (
+ )
+ from ..hparams import RayArguments, get_infer_args, get_ray_args, get_train_args, read_args
+ from ..model import load_model, load_tokenizer
+-from .callbacks import LogCallback, PissaConvertCallback, ReporterCallback
++from .callbacks import LogCallback, PissaConvertCallback, ReporterCallback, SaveConfigCallback
+ from .dpo import run_dpo
+ from .kto import run_kto
+ from .ppo import run_ppo
+@@ -68,6 +68,17 @@ def _training_function(config: dict[str, Any]) -> None:
+     if finetuning_args.pissa_convert:
+         callbacks.append(PissaConvertCallback())
+ 
++    callbacks.append(
++        SaveConfigCallback(
++            model_args=model_args,
++            data_args=data_args,
++            training_args=training_args,
++            finetuning_args=finetuning_args,
++            generating_args=generating_args,
++            raw_args=args,
++        )
++    )
++
+     if finetuning_args.use_swanlab:
+         callbacks.append(get_swanlab_callback(finetuning_args))
+ 
